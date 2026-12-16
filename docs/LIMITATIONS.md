@@ -46,8 +46,9 @@ implied to be shipped.
   compatibility.
 - Git integration is read-only indicators: branch, changed files, and diff
   lines. No commit, stage, checkout, reset, or other destructive action.
-  Output and hunk expansion are bounded and refresh supports cancellation,
-  but tracked diffs are still requested one file at a time.
+  Tracked worktree diffs are batched; output and hunk expansion are bounded,
+  and refresh supports cancellation. Staged-only changes do not have gutter
+  line indicators.
 - LSP writes use a bounded background queue and are timed out when the editor
   polls the client. Outbound JSON serialization still runs on the caller, and
   descendants that inherit pipe handles can outlive the server process.

@@ -153,31 +153,28 @@ fn refresh_cancellable(root: &Path, cancel: Option<&AtomicBool>) -> GitSnapshot 
     ) {
         Ok(status) => {
             let mut snapshot = parse_status(&status);
-            for (path, status) in snapshot.changed.clone() {
-                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                    break;
-                }
-                if status == GitFileStatus::Untracked {
-                    continue;
-                }
-                if let Ok(diff) = run_git(
-                    root,
-                    &[
-                        "diff",
-                        "--no-ext-diff",
-                        "--no-textconv",
-                        "--unified=0",
-                        "--no-color",
-                        "--",
-                        &path,
-                    ],
-                    cancel,
-                ) {
-                    let lines = parse_diff_lines(&diff);
-                    if !lines.is_empty() {
-                        snapshot.diff_lines.insert(path, lines);
-                    }
-                }
+            match run_git(
+                root,
+                &[
+                    "diff",
+                    "--raw",
+                    "-z",
+                    "--patch",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-renames",
+                    "--diff-filter=AMDT",
+                    "--unified=0",
+                    "--no-color",
+                    "--",
+                ],
+                cancel,
+            ) {
+                Ok(diff) => match parse_batched_diff(&diff) {
+                    Ok(lines) => snapshot.diff_lines = lines,
+                    Err(e) => snapshot.error = Some(e),
+                },
+                Err(e) => snapshot.error = Some(e),
             }
             snapshot
         }
@@ -311,6 +308,59 @@ fn parse_status(text: &str) -> GitSnapshot {
     snapshot
 }
 
+// Git emits all raw NUL-delimited path records before patch sections, in the
+// same order. --no-renames ensures one path per record. Avoid parsing quoted
+// patch headers: filenames may contain whitespace, newlines, or quotes.
+fn parse_batched_diff(text: &str) -> Result<HashMap<String, Vec<usize>>, String> {
+    if text.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let (raw, patch) = text
+        .split_once("\0\0")
+        .ok_or("malformed Git diff records")?;
+    let mut records = raw.split('\0');
+    let mut paths = Vec::new();
+    while let Some(header) = records.next() {
+        if !header.starts_with(':') {
+            return Err("malformed Git diff header".into());
+        }
+        let path = records.next().ok_or("missing Git diff path")?;
+        paths.push(path);
+    }
+    let mut sections = Vec::new();
+    let mut start = None;
+    for (offset, line) in patch.split_inclusive('\n').scan(0usize, |offset, line| {
+        let current = *offset;
+        *offset += line.len();
+        Some((current, line))
+    }) {
+        if line.starts_with("diff --git ") {
+            if let Some(first) = start.replace(offset) {
+                sections.push(&patch[first..offset]);
+            }
+        }
+    }
+    if let Some(first) = start {
+        sections.push(&patch[first..]);
+    }
+    if paths.len() != sections.len() {
+        return Err("Git diff path/patch count mismatch".into());
+    }
+    let mut out = HashMap::new();
+    let mut total = 0usize;
+    for (path, section) in paths.into_iter().zip(sections) {
+        let lines = parse_diff_lines(section);
+        total = total.saturating_add(lines.len());
+        if total > 1_000_000 {
+            return Err("Git diff has too many changed lines".into());
+        }
+        if !lines.is_empty() {
+            out.insert(path.to_string(), lines);
+        }
+    }
+    Ok(out)
+}
+
 fn parse_diff_lines(text: &str) -> Vec<usize> {
     let mut out = Vec::new();
     for line in text.lines() {
@@ -420,6 +470,47 @@ mod tests {
             .changed
             .contains(&("café".into(), GitFileStatus::Modified)));
         assert_eq!(snapshot.changed.len(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batched_diff_maps_special_filenames_to_their_lines() {
+        let repo = TestRepo::new();
+        let names = ["space name", "quote\"name", "line\nbreak", "café"];
+        for name in names {
+            fs::write(repo.0.join(name), "one\ntwo\n").unwrap();
+        }
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .current_dir(&repo.0)
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", GIT_EMPTY_PATH)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        git(&["add", "--", "."]);
+        git(&["commit", "-q", "-m", "names"]);
+        for name in names {
+            fs::write(repo.0.join(name), "one\nchanged\n").unwrap();
+        }
+        let result = refresh_sync(&repo.0);
+        assert!(result.error.is_none(), "{:?}", result.error);
+        for name in names {
+            assert_eq!(result.diff_lines.get(name), Some(&vec![2]), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn batched_diff_rejects_invalid_or_mismatched_records() {
+        assert!(parse_batched_diff(":100644 100644 a b M\0name\0\0").is_err());
+        assert!(parse_batched_diff("invalid\0name\0\0diff --git a/name b/name\n").is_err());
+        assert!(parse_batched_diff("").unwrap().is_empty());
     }
 
     #[test]
