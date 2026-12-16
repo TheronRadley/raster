@@ -35,11 +35,12 @@ are intentional:
 - **Language servers:** disabled by default. Raster never installs/downloads a
   server, executes project scripts, or enables project-local executable
   configuration. Server commands come only from explicit user TOML config.
-  Requests are versioned, stale responses are discarded, and hangs/crashes/
-  excessive output are bounded. Basic editing continues if LSP fails.
+  Requests are versioned, stale responses are discarded, and excessive output
+  is throttled. LSP writes use a bounded queue with a deadline checked during
+  polling; see [known limitations](docs/LIMITATIONS.md).
 - **WorkspaceEdits:** document versions and paths are validated; command
-  actions are not executed automatically; broad/multi-file edits require user
-  visibility and `trust_workspace_edits = false` by default.
+  actions are not executed automatically; broad/multi-file edits require
+  user review.
 - **Clipboard:** internal registers stay in-process. System clipboard and OSC
   52 are opt-in; OSC 52 payloads are capped; remote use requires
   `clipboard.allow_remote`. External clipboard programs are invoked without a
@@ -57,8 +58,8 @@ are intentional:
   remains possible. See [docs/LIMITATIONS.md](docs/LIMITATIONS.md).
 - Windows console-mode save/restore, macOS signal handling, and Termux
   behavior are unverified locally; CI/device validation is pending.
-- Real language servers and multi-file WorkspaceEdits have mock-server tests
-  only so far.
+- A Linux Python language-server initialization/hover smoke test is available;
+  other real servers and multi-file WorkspaceEdits need further validation.
 - System clipboard behavior depends on external programs and the user's
   terminal; failures are reported but remote leakage is prevented only by the
   documented opt-ins.

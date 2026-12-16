@@ -23,11 +23,16 @@ implied to be shipped.
    C/C++/Python native checks. Windows console FFI and
    macOS Unix signal numbers are compiled/tested in CI but not exercised on a
    local device. Termux requires separate device validation.
-3. **Real language servers are not integration-tested.** The LSP client passes
-   mock-server tests for initialize, diagnostics, completion, hover,
+3. **Real language-server coverage is limited.** An opt-in smoke test exercised
+   initialization and hover with `python-lsp-server` 1.15.0 on Linux. The LSP
+   client also passes mock-server tests for initialize, diagnostics, completion, hover,
    definition/references/rename/format/code actions, UTF-8/UTF-16 encodings,
    stale responses, hangs, crashes, flooding, and shutdown. It has not been
-   validated against `rust-analyzer`, `clangd`, `gopls`, or a Python server.
+   validated against `rust-analyzer`, `clangd`, or `gopls`; the Python smoke
+   does not cover diagnostics, edits, or other platforms. Set
+   `RASTER_PYLSP_PYTHON` to a Python executable with `pylsp` installed and run
+   `cargo test --offline --locked --test real_lsp` to repeat it. The dedicated
+   Linux CI job installs that server separately; normal builds remain offline.
 4. **WorkspaceEdit review needs more real-world validation.** Versions and
    paths are validated, broad/multi-file edits require user review, and server commands are not
    executed automatically. More tests with real servers and multiple open
@@ -41,6 +46,11 @@ implied to be shipped.
   compatibility.
 - Git integration is read-only indicators: branch, changed files, and diff
   lines. No commit, stage, checkout, reset, or other destructive action.
+  Output and hunk expansion are bounded and refresh supports cancellation,
+  but tracked diffs are still requested one file at a time.
+- LSP writes use a bounded background queue and are timed out when the editor
+  polls the client. Outbound JSON serialization still runs on the caller, and
+  descendants that inherit pipe handles can outlive the server process.
 - Debugger integration and an embedded terminal are **planned later**, not
   implemented.
 - `regex-lite` does not provide Unicode-aware case folding or `\p{...}`
@@ -54,7 +64,8 @@ implied to be shipped.
   a full CLI large-file editing/save/recovery workflow was not exercised.
 - System clipboard integration depends on external programs (`pbcopy`/
   `pbpaste`, PowerShell, `wl-copy`/`wl-paste`, or `xclip`); failures are
-  reported. OSC 52 is capped and off by default, and remote use requires
+  reported. System calls have a two-second deadline and 8 MiB limit but still
+  block the editor until completion or timeout. OSC 52 is capped and off by default, and remote use requires
   `allow_remote`. Internal registers are always available.
 - Session JSON stores paths and viewport metadata, not document contents.
   Recovery files are private on Unix (`0600` in a `0700` directory). On Windows,

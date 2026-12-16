@@ -8,9 +8,9 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::util::{short_path, wait_with_timeout};
+use crate::util::short_path;
 
 /// A path Git treats as an empty config / hook location on this platform.
 /// `/dev/null` is not a valid Win32 path; `NUL` is the Windows null device.
@@ -87,7 +87,7 @@ impl GitStatus {
                 let snapshot = if cancel_thread.load(Ordering::Relaxed) {
                     GitSnapshot::default()
                 } else {
-                    refresh_sync(&root)
+                    refresh_cancellable(&root, Some(&cancel_thread))
                 };
                 let _ = tx.send((generation, snapshot));
             })
@@ -136,6 +136,10 @@ impl GitStatus {
 }
 
 pub fn refresh_sync(root: &Path) -> GitSnapshot {
+    refresh_cancellable(root, None)
+}
+
+fn refresh_cancellable(root: &Path, cancel: Option<&AtomicBool>) -> GitSnapshot {
     match run_git(
         root,
         &[
@@ -145,10 +149,17 @@ pub fn refresh_sync(root: &Path) -> GitSnapshot {
             "-b",
             "--untracked-files=normal",
         ],
+        cancel,
     ) {
         Ok(status) => {
             let mut snapshot = parse_status(&status);
-            for (path, _) in snapshot.changed.clone() {
+            for (path, status) in snapshot.changed.clone() {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    break;
+                }
+                if status == GitFileStatus::Untracked {
+                    continue;
+                }
                 if let Ok(diff) = run_git(
                     root,
                     &[
@@ -160,6 +171,7 @@ pub fn refresh_sync(root: &Path) -> GitSnapshot {
                         "--",
                         &path,
                     ],
+                    cancel,
                 ) {
                     let lines = parse_diff_lines(&diff);
                     if !lines.is_empty() {
@@ -176,7 +188,12 @@ pub fn refresh_sync(root: &Path) -> GitSnapshot {
     }
 }
 
-fn run_git(root: &Path, args: &[&str]) -> Result<String, String> {
+const MAX_GIT_OUTPUT: usize = 8 * 1024 * 1024;
+
+fn run_git(root: &Path, args: &[&str], cancel: Option<&AtomicBool>) -> Result<String, String> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err("git canceled".into());
+    }
     let hooks_disabled = format!("core.hooksPath={GIT_EMPTY_PATH}");
     let mut command = Command::new("git");
     command
@@ -198,22 +215,61 @@ fn run_git(root: &Path, args: &[&str]) -> Result<String, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let mut child = command.spawn().map_err(|e| format!("git: {e}"))?;
-    let mut stdout = child.stdout.take();
-    let reader = std::thread::spawn(move || {
-        let mut out = String::new();
-        if let Some(mut stream) = stdout.take() {
-            let _ = stream.read_to_string(&mut out);
-        }
-        out
+    let stdout = child.stdout.take().ok_or("git stdout unavailable")?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let result = stdout
+            .take((MAX_GIT_OUTPUT + 1) as u64)
+            .read_to_end(&mut out)
+            .map(|_| out);
+        let _ = tx.send(result);
     });
-    let status = wait_with_timeout(&mut child, Duration::from_secs(2))
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "git timed out".to_string())?;
-    let output = reader.join().unwrap_or_default();
-    if !status.success() {
-        return Err(format!("git exited with {status}"));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut output = None;
+    let mut status = None;
+    loop {
+        if output.is_none() {
+            output = rx.try_recv().ok();
+        }
+        if output
+            .as_ref()
+            .is_some_and(|r| r.as_ref().is_ok_and(|b| b.len() > MAX_GIT_OUTPUT))
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("git output exceeded 8 MiB".into());
+        }
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(value) => status = value,
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(e.to_string());
+                }
+            }
+        }
+        if let (Some(result), Some(exit)) = (&output, status) {
+            if !exit.success() {
+                return Err(format!("git exited with {exit}"));
+            }
+            let bytes = result.as_ref().map_err(|e| e.to_string())?;
+            return String::from_utf8(bytes.clone())
+                .map_err(|e| format!("git output is not UTF-8: {e}"));
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) || Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                "git canceled"
+            } else {
+                "git timed out"
+            }
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
-    Ok(output)
 }
 
 fn parse_status(text: &str) -> GitSnapshot {
@@ -272,8 +328,11 @@ fn parse_diff_lines(text: &str) -> Vec<usize> {
                         .nth(1)
                         .and_then(|s| s.parse::<usize>().ok())
                         .unwrap_or(1);
-                    for n in 0..count.max(1) {
-                        out.push(start + n);
+                    let remaining = 100_000usize.saturating_sub(out.len());
+                    for n in 0..count.max(1).min(remaining) {
+                        if let Some(line) = start.checked_add(n) {
+                            out.push(line);
+                        }
                     }
                 }
             }
@@ -322,6 +381,16 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn git_refresh_honors_cancellation_and_bounds_hunk_expansion() {
+        let canceled = AtomicBool::new(true);
+        let dir = TestRepo::new();
+        assert!(refresh_cancellable(&dir.0, Some(&canceled)).error.is_some());
+        let lines = parse_diff_lines("@@ -1 +1,999999999 @@\n");
+        assert_eq!(lines.len(), 100_000);
+        assert!(parse_diff_lines("@@ -1 +18446744073709551615,2 @@\n").len() <= 2);
     }
 
     #[test]

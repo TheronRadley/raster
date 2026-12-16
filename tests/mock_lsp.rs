@@ -118,6 +118,30 @@ fn mock_server_initializes_reports_diagnostics_and_completion() {
 }
 
 #[test]
+fn non_reading_server_does_not_block_input_and_is_stopped() {
+    let dir = TestDir::new();
+    let mut client = initialized_client(&dir, &["--stop-reading"], 250);
+    let input = "x".repeat(2 * 1024 * 1024);
+    let start = Instant::now();
+    client
+        .did_open("file:///large.py", "python", 1, &input)
+        .unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "sending blocked the input loop"
+    );
+    let event = wait_event(
+        &mut client,
+        &HashMap::new(),
+        |event| matches!(event, LspEvent::Status(message) if message.contains("write timed out")),
+    );
+    assert!(event.is_some(), "stalled write was not reported");
+    let start = Instant::now();
+    client.shutdown();
+    assert!(start.elapsed() < Duration::from_secs(3), "shutdown blocked");
+}
+
+#[test]
 fn stale_completion_response_is_rejected_when_document_version_changes() {
     let dir = TestDir::new();
     let uri = "file:///stale.rs".to_string();
