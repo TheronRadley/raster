@@ -8,9 +8,9 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::util::{short_path, wait_with_timeout};
+use crate::util::short_path;
 
 /// A path Git treats as an empty config / hook location on this platform.
 /// `/dev/null` is not a valid Win32 path; `NUL` is the Windows null device.
@@ -87,7 +87,7 @@ impl GitStatus {
                 let snapshot = if cancel_thread.load(Ordering::Relaxed) {
                     GitSnapshot::default()
                 } else {
-                    refresh_sync(&root)
+                    refresh_cancellable(&root, Some(&cancel_thread))
                 };
                 let _ = tx.send((generation, snapshot));
             })
@@ -136,6 +136,10 @@ impl GitStatus {
 }
 
 pub fn refresh_sync(root: &Path) -> GitSnapshot {
+    refresh_cancellable(root, None)
+}
+
+fn refresh_cancellable(root: &Path, cancel: Option<&AtomicBool>) -> GitSnapshot {
     match run_git(
         root,
         &[
@@ -145,27 +149,32 @@ pub fn refresh_sync(root: &Path) -> GitSnapshot {
             "-b",
             "--untracked-files=normal",
         ],
+        cancel,
     ) {
         Ok(status) => {
             let mut snapshot = parse_status(&status);
-            for (path, _) in snapshot.changed.clone() {
-                if let Ok(diff) = run_git(
-                    root,
-                    &[
-                        "diff",
-                        "--no-ext-diff",
-                        "--no-textconv",
-                        "--unified=0",
-                        "--no-color",
-                        "--",
-                        &path,
-                    ],
-                ) {
-                    let lines = parse_diff_lines(&diff);
-                    if !lines.is_empty() {
-                        snapshot.diff_lines.insert(path, lines);
-                    }
-                }
+            match run_git(
+                root,
+                &[
+                    "diff",
+                    "--raw",
+                    "-z",
+                    "--patch",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-renames",
+                    "--diff-filter=AMDT",
+                    "--unified=0",
+                    "--no-color",
+                    "--",
+                ],
+                cancel,
+            ) {
+                Ok(diff) => match parse_batched_diff(&diff) {
+                    Ok(lines) => snapshot.diff_lines = lines,
+                    Err(e) => snapshot.error = Some(e),
+                },
+                Err(e) => snapshot.error = Some(e),
             }
             snapshot
         }
@@ -176,7 +185,12 @@ pub fn refresh_sync(root: &Path) -> GitSnapshot {
     }
 }
 
-fn run_git(root: &Path, args: &[&str]) -> Result<String, String> {
+const MAX_GIT_OUTPUT: usize = 8 * 1024 * 1024;
+
+fn run_git(root: &Path, args: &[&str], cancel: Option<&AtomicBool>) -> Result<String, String> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err("git canceled".into());
+    }
     let hooks_disabled = format!("core.hooksPath={GIT_EMPTY_PATH}");
     let mut command = Command::new("git");
     command
@@ -198,22 +212,61 @@ fn run_git(root: &Path, args: &[&str]) -> Result<String, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let mut child = command.spawn().map_err(|e| format!("git: {e}"))?;
-    let mut stdout = child.stdout.take();
-    let reader = std::thread::spawn(move || {
-        let mut out = String::new();
-        if let Some(mut stream) = stdout.take() {
-            let _ = stream.read_to_string(&mut out);
-        }
-        out
+    let stdout = child.stdout.take().ok_or("git stdout unavailable")?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let result = stdout
+            .take((MAX_GIT_OUTPUT + 1) as u64)
+            .read_to_end(&mut out)
+            .map(|_| out);
+        let _ = tx.send(result);
     });
-    let status = wait_with_timeout(&mut child, Duration::from_secs(2))
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "git timed out".to_string())?;
-    let output = reader.join().unwrap_or_default();
-    if !status.success() {
-        return Err(format!("git exited with {status}"));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut output = None;
+    let mut status = None;
+    loop {
+        if output.is_none() {
+            output = rx.try_recv().ok();
+        }
+        if output
+            .as_ref()
+            .is_some_and(|r| r.as_ref().is_ok_and(|b| b.len() > MAX_GIT_OUTPUT))
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("git output exceeded 8 MiB".into());
+        }
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(value) => status = value,
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(e.to_string());
+                }
+            }
+        }
+        if let (Some(result), Some(exit)) = (&output, status) {
+            if !exit.success() {
+                return Err(format!("git exited with {exit}"));
+            }
+            let bytes = result.as_ref().map_err(|e| e.to_string())?;
+            return String::from_utf8(bytes.clone())
+                .map_err(|e| format!("git output is not UTF-8: {e}"));
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) || Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                "git canceled"
+            } else {
+                "git timed out"
+            }
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
-    Ok(output)
 }
 
 fn parse_status(text: &str) -> GitSnapshot {
@@ -255,6 +308,59 @@ fn parse_status(text: &str) -> GitSnapshot {
     snapshot
 }
 
+// Git emits all raw NUL-delimited path records before patch sections, in the
+// same order. --no-renames ensures one path per record. Avoid parsing quoted
+// patch headers: filenames may contain whitespace, newlines, or quotes.
+fn parse_batched_diff(text: &str) -> Result<HashMap<String, Vec<usize>>, String> {
+    if text.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let (raw, patch) = text
+        .split_once("\0\0")
+        .ok_or("malformed Git diff records")?;
+    let mut records = raw.split('\0');
+    let mut paths = Vec::new();
+    while let Some(header) = records.next() {
+        if !header.starts_with(':') {
+            return Err("malformed Git diff header".into());
+        }
+        let path = records.next().ok_or("missing Git diff path")?;
+        paths.push(path);
+    }
+    let mut sections = Vec::new();
+    let mut start = None;
+    for (offset, line) in patch.split_inclusive('\n').scan(0usize, |offset, line| {
+        let current = *offset;
+        *offset += line.len();
+        Some((current, line))
+    }) {
+        if line.starts_with("diff --git ") {
+            if let Some(first) = start.replace(offset) {
+                sections.push(&patch[first..offset]);
+            }
+        }
+    }
+    if let Some(first) = start {
+        sections.push(&patch[first..]);
+    }
+    if paths.len() != sections.len() {
+        return Err("Git diff path/patch count mismatch".into());
+    }
+    let mut out = HashMap::new();
+    let mut total = 0usize;
+    for (path, section) in paths.into_iter().zip(sections) {
+        let lines = parse_diff_lines(section);
+        total = total.saturating_add(lines.len());
+        if total > 1_000_000 {
+            return Err("Git diff has too many changed lines".into());
+        }
+        if !lines.is_empty() {
+            out.insert(path.to_string(), lines);
+        }
+    }
+    Ok(out)
+}
+
 fn parse_diff_lines(text: &str) -> Vec<usize> {
     let mut out = Vec::new();
     for line in text.lines() {
@@ -272,8 +378,11 @@ fn parse_diff_lines(text: &str) -> Vec<usize> {
                         .nth(1)
                         .and_then(|s| s.parse::<usize>().ok())
                         .unwrap_or(1);
-                    for n in 0..count.max(1) {
-                        out.push(start + n);
+                    let remaining = 100_000usize.saturating_sub(out.len());
+                    for n in 0..count.max(1).min(remaining) {
+                        if let Some(line) = start.checked_add(n) {
+                            out.push(line);
+                        }
                     }
                 }
             }
@@ -325,6 +434,16 @@ mod tests {
     }
 
     #[test]
+    fn git_refresh_honors_cancellation_and_bounds_hunk_expansion() {
+        let canceled = AtomicBool::new(true);
+        let dir = TestRepo::new();
+        assert!(refresh_cancellable(&dir.0, Some(&canceled)).error.is_some());
+        let lines = parse_diff_lines("@@ -1 +1,999999999 @@\n");
+        assert_eq!(lines.len(), 100_000);
+        assert!(parse_diff_lines("@@ -1 +18446744073709551615,2 @@\n").len() <= 2);
+    }
+
+    #[test]
     fn parses_status_and_hunk_headers() {
         assert_eq!(
             parse_status("## main...origin/main\0 M a.rs\0?? b.rs\0").branch,
@@ -351,6 +470,47 @@ mod tests {
             .changed
             .contains(&("café".into(), GitFileStatus::Modified)));
         assert_eq!(snapshot.changed.len(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batched_diff_maps_special_filenames_to_their_lines() {
+        let repo = TestRepo::new();
+        let names = ["space name", "quote\"name", "line\nbreak", "café"];
+        for name in names {
+            fs::write(repo.0.join(name), "one\ntwo\n").unwrap();
+        }
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .current_dir(&repo.0)
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", GIT_EMPTY_PATH)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        git(&["add", "--", "."]);
+        git(&["commit", "-q", "-m", "names"]);
+        for name in names {
+            fs::write(repo.0.join(name), "one\nchanged\n").unwrap();
+        }
+        let result = refresh_sync(&repo.0);
+        assert!(result.error.is_none(), "{:?}", result.error);
+        for name in names {
+            assert_eq!(result.diff_lines.get(name), Some(&vec![2]), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn batched_diff_rejects_invalid_or_mismatched_records() {
+        assert!(parse_batched_diff(":100644 100644 a b M\0name\0\0").is_err());
+        assert!(parse_batched_diff("invalid\0name\0\0diff --git a/name b/name\n").is_err());
+        assert!(parse_batched_diff("").unwrap().is_empty());
     }
 
     #[test]

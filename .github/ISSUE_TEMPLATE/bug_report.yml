@@ -1,0 +1,22 @@
+name: Bug report
+description: Report a reproducible problem in Raster
+body:
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: Include the command, input and expected and actual behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Raster version or commit, operating system, terminal and Rust version (for source builds).
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Relevant diagnostics
+      description: Remove private paths, file contents and clipboard data. Do not post security vulnerabilities here; use the security policy.

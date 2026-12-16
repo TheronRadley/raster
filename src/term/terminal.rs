@@ -292,6 +292,8 @@ pub fn take_signals() -> Vec<SignalKind> {
 
 #[cfg(unix)]
 fn install_signal_handlers() {
+    // SAFETY: the handler has C ABI, static lifetime, and only stores to
+    // atomic flags. Signal numbers here are specific to supported Unix targets.
     SIGNAL_ONCE.call_once(|| unsafe {
         let handler = signal_handler as extern "C" fn(i32);
         let pointer = handler as usize;
@@ -422,6 +424,8 @@ fn platform_enter_raw() -> io::Result<()> {
     const ENABLE_PROCESSED_INPUT: u32 = 0x0001;
     const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x0200;
     const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+    // SAFETY: console handles are passed back to Win32; mode pointers refer
+    // to initialized local u32 values, and return values are checked.
     unsafe {
         let input = GetStdHandle(STD_INPUT_HANDLE);
         let output = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -456,12 +460,14 @@ fn platform_restore_raw() {
     const STD_OUTPUT_HANDLE: i32 = -11;
     let input_mode = WINDOWS_SAVED_MODE.swap(0, Ordering::SeqCst);
     if input_mode != 0 {
+        // SAFETY: the saved mode came from GetConsoleMode; Win32 validates the handle.
         unsafe {
             let _ = SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), input_mode);
         }
     }
     let output_mode = WINDOWS_SAVED_OUTPUT_MODE.swap(0, Ordering::SeqCst);
     if output_mode != 0 {
+        // SAFETY: the saved mode came from GetConsoleMode; Win32 validates the handle.
         unsafe {
             let _ = SetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), output_mode);
         }
@@ -471,6 +477,8 @@ fn platform_restore_raw() {
 #[cfg(windows)]
 fn windows_console_size() -> Option<Size> {
     const STD_OUTPUT_HANDLE: i32 = -11;
+    // SAFETY: info has the C layout expected by Win32 and lives through the call;
+    // failure is checked before its fields are read.
     unsafe {
         let mut info = ConsoleScreenBufferInfo::default();
         if GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &mut info) == 0 {

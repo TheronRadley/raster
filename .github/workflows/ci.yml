@@ -31,6 +31,12 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Check local documentation links and index (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          python3 scripts/test_check_docs.py
+          python3 scripts/check_docs.py
+
       - name: Check formatting
         run: cargo fmt -p raster -- --check
 
@@ -58,6 +64,12 @@ jobs:
 
       - name: Small reproducible benchmark
         run: cargo run --quiet --offline --locked --bin raster-bench -- --size-mib 1 --iterations 20 --seed 90578502313330 --output bench-ci-1mib.json
+
+      - name: Check Rust documentation (Linux)
+        if: runner.os == 'Linux'
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --offline --locked --no-deps
 
       - name: Release tests (Linux)
         if: runner.os == 'Linux'
@@ -182,3 +194,19 @@ jobs:
           components: clippy
       - run: cargo clippy --offline --locked -p raster --all-targets -- -D warnings
       - run: cargo test --offline --locked
+
+  real-python-lsp:
+    name: Real Python language-server smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install language server for integration test
+        run: python -m pip install 'python-lsp-server==1.15.0'
+      - name: Test initialize and hover against pylsp
+        env:
+          RASTER_PYLSP_PYTHON: python
+        run: cargo test --offline --locked --test real_lsp

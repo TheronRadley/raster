@@ -5,10 +5,11 @@
 use std::env;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use crate::config::ClipboardConfig;
-use crate::util::{is_termux, wait_with_timeout};
+use crate::util::is_termux;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClipboardError(pub String);
@@ -74,8 +75,8 @@ impl ClipboardManager {
         let (program, args) = self
             .set_command()
             .ok_or_else(|| ClipboardError("no supported clipboard tool found".into()))?;
-        run_clipboard(program, &args, Some(text))?;
-        Ok(program.to_string())
+        run_clipboard(&program, &args, Some(text))?;
+        Ok(program)
     }
 
     pub fn system_get(&self) -> Result<Option<String>, ClipboardError> {
@@ -87,7 +88,7 @@ impl ClipboardManager {
         let (program, args) = self
             .get_command()
             .ok_or_else(|| ClipboardError("no supported clipboard tool found".into()))?;
-        let text = run_clipboard(program, &args, None)?;
+        let text = run_clipboard(&program, &args, None)?;
         Ok(Some(text.trim_end_matches(['\r', '\n']).to_string()))
     }
 
@@ -108,25 +109,23 @@ impl ClipboardManager {
         Some(out)
     }
 
-    fn set_command(&self) -> Option<(&'static str, Vec<String>)> {
+    fn set_command(&self) -> Option<(String, Vec<String>)> {
         clipboard_command(true)
     }
 
-    fn get_command(&self) -> Option<(&'static str, Vec<String>)> {
+    fn get_command(&self) -> Option<(String, Vec<String>)> {
         clipboard_command(false)
     }
 }
 
-fn clipboard_command(set: bool) -> Option<(&'static str, Vec<String>)> {
+fn clipboard_command(set: bool) -> Option<(String, Vec<String>)> {
     if let Ok(custom) = env::var(if set {
         "RASTER_CLIPBOARD_SET_CMD"
     } else {
         "RASTER_CLIPBOARD_GET_CMD"
     }) {
         if !custom.is_empty() {
-            // Return a leaked static string so the command table has one type.
-            let leaked: &'static str = Box::leak(custom.into_boxed_str());
-            return Some((leaked, Vec::new()));
+            return Some((custom, Vec::new()));
         }
     }
     if is_termux() {
@@ -135,16 +134,17 @@ fn clipboard_command(set: bool) -> Option<(&'static str, Vec<String>)> {
                 "termux-clipboard-set"
             } else {
                 "termux-clipboard-get"
-            },
+            }
+            .into(),
             Vec::new(),
         ));
     }
     if cfg!(target_os = "macos") {
-        return Some((if set { "pbcopy" } else { "pbpaste" }, Vec::new()));
+        return Some(((if set { "pbcopy" } else { "pbpaste" }).into(), Vec::new()));
     }
     if cfg!(windows) {
         return Some((
-            "powershell",
+            "powershell".into(),
             vec![
                 "-NoProfile".into(),
                 "-NonInteractive".into(),
@@ -159,7 +159,7 @@ fn clipboard_command(set: bool) -> Option<(&'static str, Vec<String>)> {
     }
     if env::var_os("WAYLAND_DISPLAY").is_some() {
         return Some((
-            if set { "wl-copy" } else { "wl-paste" },
+            (if set { "wl-copy" } else { "wl-paste" }).into(),
             if set {
                 Vec::new()
             } else {
@@ -169,7 +169,7 @@ fn clipboard_command(set: bool) -> Option<(&'static str, Vec<String>)> {
     }
     if env::var_os("DISPLAY").is_some() {
         return Some((
-            "xclip",
+            "xclip".into(),
             if set {
                 vec!["-selection".into(), "clipboard".into(), "-i".into()]
             } else {
@@ -180,13 +180,27 @@ fn clipboard_command(set: bool) -> Option<(&'static str, Vec<String>)> {
     None
 }
 
+const MAX_CLIPBOARD_BYTES: usize = 8 * 1024 * 1024;
+
 fn run_clipboard(
     program: &str,
     args: &[String],
     input: Option<&str>,
 ) -> Result<String, ClipboardError> {
-    let mut command = Command::new(program);
-    command
+    run_clipboard_with_timeout(program, args, input, Duration::from_secs(2))
+}
+
+fn run_clipboard_with_timeout(
+    program: &str,
+    args: &[String],
+    input: Option<&str>,
+    timeout: Duration,
+) -> Result<String, ClipboardError> {
+    if input.is_some_and(|s| s.len() > MAX_CLIPBOARD_BYTES) {
+        return Err(ClipboardError("clipboard input exceeds 8 MiB".into()));
+    }
+    let deadline = Instant::now() + timeout;
+    let mut child = Command::new(program)
         .args(args)
         .env("LC_ALL", "C")
         .stdin(if input.is_some() {
@@ -195,33 +209,77 @@ fn run_clipboard(
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = command
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|e| ClipboardError(format!("{program}: {e}")))?;
+    let (write_tx, write_rx) = mpsc::sync_channel(1);
     if let Some(text) = input {
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(text.as_bytes())
-                .map_err(|e| ClipboardError(e.to_string()))?;
-        }
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let data = text.as_bytes().to_vec();
+        std::thread::spawn(move || {
+            let _ = write_tx.send(stdin.write_all(&data));
+        });
+    } else {
+        let _ = write_tx.send(Ok(()));
     }
-    let mut stdout = child.stdout.take();
-    let reader = std::thread::spawn(move || {
-        let mut out = String::new();
-        if let Some(mut stream) = stdout.take() {
-            let _ = stream.read_to_string(&mut out);
-        }
-        out
+    let stdout = child.stdout.take().expect("piped stdout");
+    let (read_tx, read_rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = stdout
+            .take((MAX_CLIPBOARD_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map(|_| bytes);
+        let _ = read_tx.send(result);
     });
-    let status = wait_with_timeout(&mut child, Duration::from_secs(2))
-        .map_err(|e| ClipboardError(e.to_string()))?
-        .ok_or_else(|| ClipboardError(format!("{program} timed out")))?;
-    let output = reader.join().unwrap_or_default();
-    if !status.success() {
-        return Err(ClipboardError(format!("{program} exited with {status}")));
+    let mut written = None;
+    let mut output = None;
+    let mut status = None;
+    loop {
+        if written.is_none() {
+            written = write_rx.try_recv().ok();
+        }
+        if output.is_none() {
+            output = read_rx.try_recv().ok();
+        }
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(value) => status = value,
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ClipboardError(e.to_string()));
+                }
+            }
+        }
+        if output
+            .as_ref()
+            .is_some_and(|r| r.as_ref().is_ok_and(|b| b.len() > MAX_CLIPBOARD_BYTES))
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ClipboardError("clipboard output exceeds 8 MiB".into()));
+        }
+        if let (Some(write_result), Some(read_result), Some(exit)) = (&written, &output, status) {
+            if !exit.success() {
+                return Err(ClipboardError(format!("{program} exited with {exit}")));
+            }
+            if let Err(e) = write_result {
+                return Err(ClipboardError(format!("clipboard write failed: {e}")));
+            }
+            let bytes = read_result
+                .as_ref()
+                .map_err(|e| ClipboardError(format!("clipboard read failed: {e}")))?;
+            return String::from_utf8(bytes.clone())
+                .map_err(|e| ClipboardError(format!("clipboard is not UTF-8: {e}")));
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ClipboardError(format!("{program} timed out")));
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
-    Ok(output)
 }
 
 fn base64(data: &[u8]) -> String {
@@ -291,6 +349,53 @@ mod tests {
         assert!(clip.warning().is_some());
         assert!(!clip.system_allowed());
         assert!(!clip.osc52_allowed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clipboard_streams_both_directions_and_rejects_oversized_input() {
+        let input = "مرحبا😀".repeat(8192);
+        let result =
+            run_clipboard_with_timeout("/bin/cat", &[], Some(&input), Duration::from_secs(3))
+                .unwrap();
+        assert_eq!(result, input);
+        let oversized = "x".repeat(MAX_CLIPBOARD_BYTES + 1);
+        assert!(run_clipboard_with_timeout(
+            "/bin/cat",
+            &[],
+            Some(&oversized),
+            Duration::from_secs(3)
+        )
+        .unwrap_err()
+        .0
+        .contains("input exceeds"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocked_clipboard_input_times_out() {
+        let input = "x".repeat(2 * 1024 * 1024);
+        let start = Instant::now();
+        let result = run_clipboard_with_timeout(
+            "/bin/sh",
+            &["-c".into(), "exec sleep 10".into()],
+            Some(&input),
+            Duration::from_millis(200),
+        );
+        assert!(result.unwrap_err().0.contains("timed out"));
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn excessive_clipboard_output_is_rejected() {
+        let result = run_clipboard_with_timeout(
+            "/bin/sh",
+            &["-c".into(), "exec head -c 9000000 /dev/zero".into()],
+            None,
+            Duration::from_secs(3),
+        );
+        assert!(result.unwrap_err().0.contains("exceeds"));
     }
 
     #[test]

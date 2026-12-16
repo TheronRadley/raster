@@ -2,14 +2,15 @@
 //! never installs one, executes a project script, or reads executable
 //! project-local configuration.
 //!
-//! The client is non-blocking: a reader thread parses JSON-RPC, pending
-//! requests carry a document version, stale responses are rejected, and
-//! requests time out. Output is bounded to protect the interactive loop.
+//! A reader thread parses JSON-RPC, pending requests carry a document version,
+//! stale responses are rejected, and requests time out. Reader output is
+//! bounded. A bounded writer queue keeps a server that stops reading off the
+//! input thread; stalled writes are detected when the client is polled.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -121,7 +122,10 @@ enum ReaderEvent {
 
 pub struct LspClient {
     child: Child,
-    stdin: ChildStdin,
+    writer_tx: Option<SyncSender<Vec<u8>>>,
+    writer_rx: Receiver<Result<(), String>>,
+    writer: Option<JoinHandle<()>>,
+    writes_pending: VecDeque<Instant>,
     rx: Receiver<ReaderEvent>,
     reader: Option<JoinHandle<()>>,
     next_id: u64,
@@ -155,15 +159,49 @@ impl LspClient {
             .take()
             .ok_or_else(|| LspError("server stdout unavailable".into()))?;
         let (tx, rx) = mpsc::sync_channel::<ReaderEvent>(128);
-        let reader = std::thread::Builder::new()
+        let reader = match std::thread::Builder::new()
             .name("raster-lsp-reader".into())
             .spawn(move || {
                 reader_loop(stdout, tx);
-            })
-            .map_err(|e| LspError(e.to_string()))?;
+            }) {
+            Ok(reader) => reader,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(LspError(e.to_string()));
+            }
+        };
+        let (writer_tx, writer_requests) = mpsc::sync_channel::<Vec<u8>>(4);
+        let (writer_results, writer_rx) = mpsc::sync_channel(8);
+        let writer = std::thread::Builder::new()
+            .name("raster-lsp-writer".into())
+            .spawn(move || {
+                let mut stdin = stdin;
+                while let Ok(frame) = writer_requests.recv() {
+                    let result = stdin
+                        .write_all(&frame)
+                        .and_then(|()| stdin.flush())
+                        .map_err(|e| e.to_string());
+                    let failed = result.is_err();
+                    if writer_results.send(result).is_err() || failed {
+                        break;
+                    }
+                }
+            });
+        let writer = match writer {
+            Ok(writer) => writer,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(LspError(e.to_string()));
+            }
+        };
         Ok(Self {
             child,
-            stdin,
+            writer_tx: Some(writer_tx),
+            writer_rx,
+            writer: Some(writer),
+            writes_pending: VecDeque::new(),
             rx,
             reader: Some(reader),
             next_id: 1,
@@ -297,12 +335,59 @@ impl LspClient {
     }
 
     fn write(&mut self, message: &Json) -> Result<(), LspError> {
-        write_message(&mut self.stdin, message)
-            .map_err(|e| LspError(format!("LSP write failed: {e}")))
+        const MAX_OUTBOUND_BYTES: usize = 16 * 1024 * 1024;
+        let body = message.to_compact_string();
+        if body.len() > MAX_OUTBOUND_BYTES {
+            return Err(LspError("LSP outbound message exceeds 16 MiB".into()));
+        }
+        let mut frame = format!(
+            "Content-Length: {}\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        frame.extend_from_slice(body.as_bytes());
+        let Some(writer) = &self.writer_tx else {
+            return Err(LspError("LSP writer stopped".into()));
+        };
+        match writer.try_send(frame) {
+            Ok(()) => {
+                self.writes_pending.push_back(Instant::now());
+                Ok(())
+            }
+            Err(error) => {
+                // A dropped notification desynchronizes document versions. Stop
+                // the server rather than continuing with an incomplete stream.
+                self.writer_tx = None;
+                let _ = self.child.kill();
+                Err(LspError(format!("LSP writer unavailable: {error}")))
+            }
+        }
     }
 
     pub fn poll(&mut self, doc_versions: &HashMap<String, u64>) -> Vec<LspEvent> {
         let mut events = Vec::new();
+        while let Ok(result) = self.writer_rx.try_recv() {
+            self.writes_pending.pop_front();
+            if let Err(error) = result {
+                self.writer_tx = None;
+                self.writes_pending.clear();
+                let _ = self.child.kill();
+                events.push(LspEvent::Status(format!("LSP write failed: {error}")));
+                break;
+            }
+        }
+        if self
+            .writes_pending
+            .front()
+            .is_some_and(|started| started.elapsed() > self.timeout)
+        {
+            self.writer_tx = None;
+            self.writes_pending.clear();
+            let _ = self.child.kill();
+            events.push(LspEvent::Status(
+                "LSP write timed out; server stopped".into(),
+            ));
+        }
         while let Ok(raw) = self.rx.try_recv() {
             match raw {
                 ReaderEvent::Error(e) => {
@@ -483,8 +568,14 @@ impl LspClient {
             let _ = self.child.wait();
         }
         self.initialized = false;
-        if let Some(reader) = self.reader.take() {
+        self.writer_tx = None;
+        // Descendants can inherit server pipe handles; never wait forever for
+        // a reader/writer thread whose pipe is still held by another process.
+        if let Some(reader) = self.reader.take().filter(|thread| thread.is_finished()) {
             let _ = reader.join();
+        }
+        if let Some(writer) = self.writer.take().filter(|thread| thread.is_finished()) {
+            let _ = writer.join();
         }
     }
 }

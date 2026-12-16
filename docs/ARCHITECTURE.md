@@ -19,6 +19,25 @@ input thread, and process loop.
 | Search, syntax, language services | `core/search.rs`, `core/syntax.rs`, `core/project.rs`, `app/search_worker.rs`, `lsp.rs`, `git.rs` | Bounded literal/regex search, lexical syntax worker, ignore-aware project workers, optional LSP client, read-only Git indicators. |
 | Configuration | `config.rs`, `cli.rs` | Strict TOML subset parser, CLI overrides, key map construction, path resolution. |
 
+## Data flow
+
+```text
+terminal input --> input parser --> editor controller --> commands / transactions
+                                          |                    |
+                                          |                rope + history
+                                          v                    |
+                                   frame / renderer <----------+
+                                          |
+                                   terminal output
+
+controller --> background search / project / syntax / Git / LSP
+           <-- versioned or generation-tagged results where supported
+```
+
+Workers and external processes have different cancellation and deadline
+properties; the diagram does not imply all I/O is non-blocking. See
+[known limitations](LIMITATIONS.md).
+
 ## Why a rope
 
 `ropey` 1.6.1 is a balanced rope with logarithmic edits, cheap shared clones,
@@ -52,7 +71,7 @@ Every mutation goes through `Transaction`: typing, replacement, multicursor
 edits, formatting, undo, and redo. A transaction produces forward and inverse
 edits only; the inverse edits rebuild prior text and explicit after-selection
 positions. `History` stores inverse transactions, never document copies, and
-exposes a monotonic `position()` so `Buffer` can track clean/dirty state in
+exposes a unique identity for each history state so `Buffer` can track clean/dirty state in
 O(1) without hashing the whole document on every frame. Undo/redo restore exact
 text and cursors; returning to the last saved history point clears the dirty
 indicator.

@@ -73,7 +73,10 @@ Defaults match `Config::default()` in `src/config.rs`.
 Internal registers (`Ctrl+C`, `Ctrl+X`, `Ctrl+V`) are always available and
 never leave the process. System clipboard and OSC 52 require explicit opt-in;
 remote sessions additionally require `allow_remote`. The renderer sanitizes
-clipboard payloads and caps OSC 52 output.
+clipboard payloads and caps OSC 52 output. System clipboard subprocesses have
+an 8 MiB input/output limit and a two-second operation deadline. Clipboard
+operations still run synchronously in the editor and may pause input until the
+deadline; killing a helper does not necessarily terminate its descendants.
 
 ### `[search]`
 

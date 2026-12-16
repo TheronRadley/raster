@@ -13,6 +13,21 @@ Raster is a keyboard-first text editor and simple command prompt that run
 inside your terminal. It’s for people who want to open a file, make an edit,
 and get back to work without learning a modal editing system first.
 
+## At a glance
+
+- Modeless editing with familiar shortcuts, undo and multiple cursors.
+- Incremental find, regex replace, a file picker and command palette.
+- Optional splits, session recovery and configured language servers.
+- A small prompt with built-in `cd`, `edit` and `help`.
+
+Raster favors a familiar, keyboard-first workflow over requiring a modal
+editing style. Its optional Vim-inspired profile is partial, not a full Vim
+implementation.
+
+> **Under development:** Arabic shaping and bidirectional rendering are not
+> complete, and some platform behavior still needs device testing. See the
+> [known limitations and roadmap](docs/LIMITATIONS.md).
+
 ## Quick start
 
 ### Install
@@ -61,6 +76,56 @@ raster --help         # command-line options
 
 The Windows installer does not add Raster to PATH automatically.
 
+## Requirements and platform status
+
+Source builds require Rust **1.88 or newer**, Cargo and a C linker. Windows
+source builds also need the MSVC toolchain and Microsoft C++ Build Tools.
+Raster requires an interactive terminal for editing; headless replay is
+available for testing.
+
+| Platform | Current evidence | Still needed |
+| --- | --- | --- |
+| Linux | Linux CI and PTY smoke tests | Broader terminal and device testing |
+| macOS | Build and test jobs in CI | Interactive device validation |
+| Windows | Build and installer tests in CI | Interactive Windows 10/11 validation |
+| Android / Termux | Manual test plan | Device validation; no Termux CI |
+
+See the [platform matrix](docs/PLATFORMS.md) for details and per-commit CI
+results. These checks do not guarantee support on every terminal.
+
+## Configuration
+
+Raster works without a configuration file. For example, create a user config
+at the path reported by `raster --health` with:
+
+```toml
+[editor]
+tab_width = 4
+soft_wrap = true
+```
+
+See the [configuration guide](docs/CONFIG.md) for the config location, all
+settings and command-line overrides.
+
+## Troubleshooting
+
+- **Windows warns about the installer:** the linked preview is unsigned;
+  SmartScreen may warn. It predates current safety fixes.
+- **`raster` is not found:** the installer does not modify PATH. Use the Start
+  menu shortcut or run the executable by its full path. Source builds produce
+  `target/release/raster` (or `target\release\raster.exe` on Windows).
+- **A shortcut does not reach Raster:** terminals and multiplexers can consume
+  keys such as `Ctrl+S` and `Ctrl+Q`. See the
+  [shortcut reference](docs/SHORTCUTS.md) for alternatives.
+
+To check a source build without opening the interactive editor:
+
+```sh
+cargo run --offline --locked --bin raster -- --no-config --health
+cargo run --offline --locked --bin raster -- --no-config --no-session --no-lsp \
+  --replay examples/replay.txt --dump-screen screen.txt
+```
+
 ## How the prompt works
 
 Raster runs inside your terminal; it is not a terminal emulator. The prompt
@@ -90,7 +155,21 @@ real language-server testing, and interactive Windows, macOS, and Termux
 validation remain open. See [known limitations](docs/LIMITATIONS.md) and the
 [platform matrix](docs/PLATFORMS.md).
 
+## Contributing
+
+Start with the [contributing guide](CONTRIBUTING.md), then run these checks
+from the repository root:
+
+```sh
+cargo fmt -p raster -- --check
+cargo clippy --offline --locked -p raster --all-targets -- -D warnings
+cargo test --offline --locked
+```
+
 ## Documentation
+
+The [documentation index](docs/README.md) lists every guide. Common starting
+points:
 
 - [Shell](docs/SHELL.md)
 - [Configuration](docs/CONFIG.md)

@@ -12,6 +12,7 @@ use raster::lsp::{read_message, write_message};
 struct Options {
     delay_ms: u64,
     hang: bool,
+    stop_reading: bool,
     crash: bool,
     flood: usize,
     encoding: String,
@@ -21,6 +22,7 @@ fn options() -> Options {
     let mut out = Options {
         delay_ms: 0,
         hang: false,
+        stop_reading: false,
         crash: false,
         flood: 0,
         encoding: "utf-16".into(),
@@ -34,6 +36,7 @@ fn options() -> Options {
                 out.delay_ms = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(0);
             }
             "--hang" => out.hang = true,
+            "--stop-reading" => out.stop_reading = true,
             "--crash" => out.crash = true,
             "--flood" => {
                 i += 1;
@@ -117,6 +120,9 @@ fn main() {
             continue;
         }
         if method == "initialized" {
+            if opts.stop_reading {
+                std::thread::sleep(Duration::from_secs(30));
+            }
             for (uri, (version, _)) in documents.clone() {
                 publish_diagnostics(&mut stdout, &uri, version);
             }
